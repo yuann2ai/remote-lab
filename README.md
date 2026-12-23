@@ -8,7 +8,8 @@ MCP 브리지를 함께 제공하므로 Claude Code 같은 에이전트에 바�
                                                      ├ mss: 화면 캡처 + 축소 + 커서 표시
                                                      ├ SendInput: 마우스/키보드 (유니코드 입력)
                                                      ├ EnumWindows: 창 목록과 포커스
-                                                     └ UI Automation: 접근성 트리 (버튼·입력칸을 ref로 조작)
+                                                     ├ UI Automation: 접근성 트리 (버튼·입력칸을 ref로 조작)
+                                                     └ 공유 폴더: 파일 업로드/다운로드
 ```
 
 ## 실행 (호스트 PC)
@@ -32,7 +33,7 @@ claude mcp add remote-lab -e REMOTE_LAB_URL=http://127.0.0.1:8765 -e REMOTE_LAB_
 `mcp_bridge.py`는 표준 라이브러리만 씁니다. 그래서 에이전트가 도는 다른 PC나 Mac에도 이 파일 하나만 복사하면 됩니다.
 같은 PC에서 쓸 때는 토큰을 생략해도 `~/.remote-lab/token`을 자동으로 읽습니다.
 
-MCP 도구: `ui_tree`, `ui_action`, `wake_pc`, `screenshot`, `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `press_key`, `list_windows`, `focus_window`, `wait`
+MCP 도구: `ui_tree`, `ui_action`, `list_files`, `upload_file`, `download_file`, `delete_file`, `wake_pc`, `screenshot`, `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `press_key`, `list_windows`, `focus_window`, `wait`
 - 모든 좌표는 **가장 최근 스크린샷의 픽셀 좌표**입니다. 에이전트가 축소 비율을 계산할 필요가 없습니다.
 - 동작 도구에 `screenshot: true`를 주면 동작 후 화면을 바로 돌려받습니다.
 
@@ -103,6 +104,24 @@ claude mcp add remote-lab -e REMOTE_LAB_URL=http://<PC>:8765 -e REMOTE_LAB_TOKEN
 
 참고: 패킷은 모든 로컬 인터페이스로 `255.255.255.255`와 `x.y.z.255`에 함께 보냅니다. Tailscale 같은 오버레이 망(100.64.0.0/10)에는 브로드캐스트가 없으므로 건너뜁니다.
 
+## 파일 전송
+
+에이전트와 PC 사이에 파일을 주고받는 통로는 **공유 폴더 하나**입니다. 기본 위치는 `~/remote-lab-files`이고, `--files-root`로 바꿀 수 있습니다.
+
+- 모든 경로는 공유 폴더 기준 상대 경로입니다(`docs/보고서.pdf`). `..`, 절대 경로, 드라이브 문자, UNC 경로, 폴더 밖을 가리키는 정션·심볼릭 링크, `NUL` 같은 장치 이름, `파일:스트림` 형식은 모두 거부합니다.
+  토큰이 새어 나가도 이 폴더 밖의 파일은 읽거나 덮어쓸 수 없습니다.
+- 응답에 Windows 절대 경로(`abs_path`)가 들어 있습니다. 에이전트는 이 경로를 앱의 열기/저장 대화상자에 입력해서 업로드한 파일을 바로 열 수 있습니다.
+- 업로드는 임시 파일에 쓴 뒤 한 번에 바꿔 넣습니다. 그래서 중간에 끊겨도 반쯤 쓴 파일이 남지 않습니다. 같은 이름이 있으면 `overwrite`를 줘야 덮어씁니다.
+- 삭제는 파일과 빈 폴더만 됩니다(폴더 통째 삭제는 없음). 최대 업로드 크기는 `--max-upload-mb`(기본 2048)입니다.
+- 사람이 PC를 쓰는 중(`paused`)에도 파일 전송은 됩니다. 마우스·키보드를 건드리지 않기 때문입니다. **긴급 정지** 중에는 쓰기(업로드·이동·삭제)를 거부하고 읽기만 허용합니다.
+
+MCP에서는 `upload_file`(에이전트 쪽 파일 `local_path` 또는 `text`를 PC로), `download_file`(PC의 파일을 `local_path`로 저장하거나, 생략하면 텍스트·이미지를 바로 보여 줌), `list_files`, `delete_file`을 씁니다.
+
+```bash
+curl -H "Authorization: Bearer $T" -T report.pdf "localhost:8765/files/upload?path=docs/report.pdf"
+curl -H "Authorization: Bearer $T" -o out.pdf "localhost:8765/files/download?path=docs/report.pdf"
+```
+
 ## 사람과 함께 쓰기: 작업 중 표시와 자동 정지
 
 에이전트가 입력을 보내기 시작하면 모든 모니터 상단에 **"에이전트가 이 PC를 조작하는 중"** 배너가 뜹니다.
@@ -134,6 +153,10 @@ claude mcp add remote-lab -e REMOTE_LAB_URL=http://<PC>:8765 -e REMOTE_LAB_TOKEN
 | POST | `/action` | 동작 하나, 또는 `{"actions": [...], "space": "image"}` 배치 |
 | GET | `/tree` | 접근성 트리. `hwnd` 또는 `title`(기본: 맨 앞 창), `query`(이름 검색), `all=1`(컨테이너 포함), `offscreen=1`, `max_nodes` |
 | POST | `/element` | `{"ref","action","value"}`. action: `invoke` `click` `double_click` `right_click` `set_value` `toggle` `expand` `collapse` `select` `focus` `scroll_into_view` `read_text` `info` |
+| GET | `/files` | 공유 폴더 목록(`path=하위/폴더`) 또는 파일 정보 |
+| GET | `/files/download` | `path=` 파일 내용 그대로 |
+| PUT | `/files/upload` | `path=`, `overwrite=1`. 본문이 곧 파일 내용 (`Content-Length` 필요) |
+| POST | `/files/mkdir` · `/files/delete` · `/files/move` | `{"path"}` · `{"path"}` · `{"from","to","overwrite"}` |
 | GET | `/control` | 에이전트 상태: `idle` `active` `paused`(사람 사용 중) `stopped`(긴급 정지) |
 | POST | `/control` | `{"action": "stop" \| "resume"}`. 사람용이며, MCP 도구에는 노출하지 않습니다 |
 | GET | `/view` | 사람이 에이전트 동작을 지켜보는 실시간 뷰어 (정지/재개 버튼 포함) |

@@ -11,6 +11,11 @@ Endpoints (all need `Authorization: Bearer <token>` or `?token=<token>`):
   POST /element                    {"ref": "e12", "action": "invoke|click|set_value|toggle|expand|collapse|select|focus|read_text|scroll_into_view|info", "value": ...}
   POST /wol                        Wake-on-LAN: {"name": saved} or {"mac": ..}, "wait": true; also GET /wol/targets,
                                    POST /wol/targets {"name","mac","host"}, GET /wol/check (can THIS PC be woken?)
+  GET  /files                      list the shared folder (?path=sub/dir) or stat a file
+  GET  /files/download             ?path=... -> raw bytes
+  PUT  /files/upload               ?path=...&overwrite=1, raw body = file bytes
+  POST /files/mkdir|delete|move    {"path"} / {"path"} / {"from","to","overwrite"}
+                                   (all file paths are relative to the shared folder, see files.py)
   GET  /control                    agent presence: idle | active | paused (a person is using the PC) | stopped
   POST /control                    {"action": "stop" | "resume"}  (for the person, not the agent)
   GET  /view                       live viewer page for humans watching the agent
@@ -20,13 +25,14 @@ from . import dpi  # noqa: F401  (must come first: sets DPI awareness)
 import argparse
 import ipaddress
 import json
+import socket
 import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from . import auth, capture, inputs, uia, windows, wol
+from . import auth, capture, files, inputs, uia, windows, wol
 from .presence import Paused, presence
 
 MAX_BODY = 1 << 20
@@ -201,6 +207,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._action(self._body())
             if path.startswith("/wol"):
                 return self._json(*wol.handle_http(method, path, q, self._body))
+            if path == "/files" or path.startswith("/files/"):
+                res = files.handle_http(method, path, q, self, self._write_allowed)
+                return None if res is None else self._json(*res)
             if route == ("GET", "/tree"):
                 return self._tree(q)
             if route == ("POST", "/element"):
@@ -214,6 +223,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"ok": False, "error": f"no route {method} {path}"})
         except (Paused, inputs.Interrupted) as e:
             return self._json(423, self._paused_body(e))
+        except FileNotFoundError as e:
+            return self._json(404, {"ok": False, "error": str(e)})
+        except FileExistsError as e:
+            return self._json(409, {"ok": False, "error": str(e), "exists": True})
+        except PermissionError as e:
+            return self._json(403, {"ok": False, "error": str(e)})
         except uia.StaleRef as e:
             return self._json(410, {"ok": False, "error": str(e), "stale": True})
         except TimeoutError as e:
@@ -229,6 +244,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._dispatch("POST")
+
+    def do_PUT(self):
+        self._dispatch("PUT")
+
+    @staticmethod
+    def _write_allowed():
+        """File writes are not input, so a person merely using the PC does not block them,
+        but the emergency stop does."""
+        if presence.state() == "stopped":
+            raise Paused("stopped", "the person pressed the emergency stop; file changes are refused")
 
     @staticmethod
     def _paused_body(e: Exception) -> dict:
@@ -352,6 +377,18 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "results": results, **state()})
 
 
+class _Server(ThreadingHTTPServer):
+    """No SO_REUSEADDR: on Windows it lets a second process bind the same port and receive some of the
+    requests (tokens included). SO_EXCLUSIVEADDRUSE makes the port ours alone."""
+    allow_reuse_address = False
+    daemon_threads = True
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def main():
     ap = argparse.ArgumentParser(description="Agent-facing remote screen API")
     ap.add_argument("--host", default="127.0.0.1",
@@ -365,7 +402,10 @@ def main():
                     help="seconds without human input before the agent may continue (default 10)")
     ap.add_argument("--idle-after", type=float, default=20.0,
                     help="seconds without agent actions before the banner hides (default 20)")
+    ap.add_argument("--files-root", help="shared folder for file transfer (default ~/remote-lab-files)")
+    ap.add_argument("--max-upload-mb", type=int, default=2048, help="largest accepted upload (default 2048)")
     args = ap.parse_args()
+    files.configure(args.files_root, args.max_upload_mb)
     presence.start(overlay=not args.no_overlay, yield_to_human=not args.no_yield,
                    resume_after=args.resume_after, idle_after=args.idle_after)
 
@@ -374,10 +414,10 @@ def main():
         loopback = ipaddress.ip_address(args.host).is_loopback
     except ValueError:
         loopback = args.host == "localhost"
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    srv.daemon_threads = True
+    srv = _Server((args.host, args.port), Handler)
     print(f"remote-lab listening on http://{args.host}:{args.port}")
     print(f"token: {Handler.token}")
+    print(f"shared folder: {files.ROOT}")
     print(f"viewer: http://{args.host}:{args.port}/view?token={Handler.token}")
     if not loopback:
         print("WARNING: bound to a non-loopback address. Anyone with the token controls this PC; "

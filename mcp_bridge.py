@@ -161,6 +161,31 @@ TOOLS = [
          "name": {"type": "string", "description": "Saved target name"},
          "mac": {"type": "string", "description": "MAC address, if not saved"},
          "wait": {"type": "boolean", "description": "Wait (up to 3 min) until the PC answers again"}}}},
+    {"name": "list_files",
+     "description": "List the remote PC's shared folder (the only place file tools can reach). Paths are "
+                    "relative to it, e.g. 'reports/q3'. Also shows the folder's absolute Windows path, which "
+                    "you can type into an app's Open/Save dialog.",
+     "inputSchema": {"type": "object", "properties": {"path": {"type": "string", "description": "default: top"}}}},
+    {"name": "upload_file",
+     "description": "Copy a file from THIS machine (where the agent runs) to the remote PC's shared folder, "
+                    "or write `text` directly. Missing folders are created.",
+     "inputSchema": {"type": "object", "required": ["remote_path"], "properties": {
+         "remote_path": {"type": "string", "description": "Destination relative to the shared folder"},
+         "local_path": {"type": "string", "description": "File on this machine to send"},
+         "text": {"type": "string", "description": "Or: UTF-8 text to write instead of a local file"},
+         "overwrite": {"type": "boolean", "description": "Replace an existing file (default false)"}}}},
+    {"name": "download_file",
+     "description": "Copy a file from the remote PC's shared folder to THIS machine (local_path), or, without "
+                    "local_path, return its content: text files as text, images as an image.",
+     "inputSchema": {"type": "object", "required": ["remote_path"], "properties": {
+         "remote_path": {"type": "string"},
+         "local_path": {"type": "string", "description": "Where to save it here; an existing folder keeps "
+                                                         "the remote file name"},
+         "overwrite": {"type": "boolean", "description": "Replace an existing local file (default false)"}}}},
+    {"name": "delete_file",
+     "description": "Delete a file or an empty folder in the remote shared folder.",
+     "inputSchema": {"type": "object", "required": ["remote_path"], "properties": {
+         "remote_path": {"type": "string"}}}},
     {"name": "wait", "description": "Wait for the UI to settle (ms, max 10000).",
      "inputSchema": {"type": "object", "properties": {"ms": {"type": "integer"}, "screenshot": _SHOT}}},
 ]
@@ -223,6 +248,136 @@ def ui_action(a: dict) -> list:
     return out
 
 
+INLINE_LIMIT = 200_000  # bytes of file content returned straight into the conversation
+
+
+def _stream_req(method: str, path: str, query: dict, data=None, length: int | None = None):
+    url = URL + path + "?" + urllib.parse.urlencode(query)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    if data is not None:
+        headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(length)})
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        return urllib.request.urlopen(req, timeout=120)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            msg = json.loads(raw).get("error", "")
+        except ValueError:
+            msg = raw.decode(errors="replace")
+        raise RemoteError(("NOT DONE, " if e.code == 423 else f"HTTP {e.code}: ") + msg) from None
+    except urllib.error.URLError as e:
+        if data is not None and isinstance(e.reason, ConnectionError):
+            raise RemoteError(f"the server rejected the upload and closed the connection ({e.reason}). "
+                              "Likely causes: the file exceeds the server's --max-upload-mb limit, the target "
+                              "already exists, or the target is open in another program on the PC") from None
+        raise RemoteError(f"cannot reach {URL}: {e.reason}") from None
+
+
+def _size(n) -> str:
+    if n is None:
+        return "-"
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def list_files(a: dict) -> list:
+    res = _json("GET", "/files", query={"path": a.get("path") or ""})
+    if "entry" in res:
+        e = res["entry"]
+        return [{"type": "text", "text": f"file {e['path']} {_size(e['size'])} modified {e['modified']}\n"
+                                         f"absolute path on the PC: {res['abs_path']}"}]
+    lines = [f"{'[dir] ' if e['type'] == 'dir' else ''}{e['name']}\t{_size(e['size'])}\t{e['modified']}"
+             for e in res["entries"]]
+    head = f"{res['abs_path']} ({len(lines)} entries; shared folder root: {res['root']})"
+    return [{"type": "text", "text": head + "\n" + ("\n".join(lines) or "(empty)")}]
+
+
+def upload_file(a: dict) -> list:
+    q = {"path": a["remote_path"], "overwrite": int(bool(a.get("overwrite")))}
+    if a.get("text") is not None:
+        data = a["text"].encode("utf-8")
+        with _stream_req("PUT", "/files/upload", q, data, len(data)) as r:
+            res = json.loads(r.read())
+    else:
+        lp = a.get("local_path")
+        if not lp:
+            raise ValueError("upload_file needs local_path or text")
+        lp = os.path.expanduser(lp)
+        # The server rejects a large upload before reading it, which the client only sees as a
+        # connection reset, so check the usual reasons first and give a clear message.
+        if _json("GET", "/control").get("state") == "stopped":
+            raise RemoteError("NOT DONE, the person pressed the emergency stop; file changes are refused")
+        if not a.get("overwrite"):
+            try:
+                _json("GET", "/files", query={"path": a["remote_path"]})
+                raise RemoteError(f"{a['remote_path']!r} already exists on the PC; set overwrite to replace it")
+            except RemoteError as e:
+                if not str(e).startswith("HTTP 404"):
+                    raise
+        with open(lp, "rb") as f:
+            with _stream_req("PUT", "/files/upload", q, f, os.fstat(f.fileno()).st_size) as r:
+                res = json.loads(r.read())
+    return [{"type": "text", "text": f"uploaded {_size(res['size'])} to {res['abs_path']}"}]
+
+
+def download_file(a: dict) -> list:
+    lp = a.get("local_path")
+    with _stream_req("GET", "/files/download", {"path": a["remote_path"]}) as r:
+        mime = r.headers.get("Content-Type", "application/octet-stream")
+        size = int(r.headers.get("Content-Length") or 0)
+        if lp:
+            lp = os.path.expanduser(lp)
+            if os.path.isdir(lp):
+                lp = os.path.join(lp, os.path.basename(a["remote_path"].replace("\\", "/")))
+            if os.path.exists(lp) and not a.get("overwrite"):
+                raise ValueError(f"{lp} already exists here; set overwrite to replace it")
+            tmp = lp + ".part"
+            try:
+                got = 0
+                with open(tmp, "wb") as f:
+                    while chunk := r.read(1 << 20):
+                        f.write(chunk)
+                        got += len(chunk)
+                if size and got != size:
+                    raise RemoteError(f"download cut off: {got}/{size} bytes")
+                os.replace(tmp, lp)
+            finally:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            return [{"type": "text", "text": f"saved {_size(size)} to {os.path.abspath(lp)}"}]
+        if size > INLINE_LIMIT:
+            raise ValueError(f"file is {_size(size)}; pass local_path to save it instead of reading it inline")
+        data = r.read()
+    if mime in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+        return [{"type": "image", "data": base64.b64encode(data).decode(), "mimeType": mime},
+                {"type": "text", "text": f"{a['remote_path']} ({_size(size)})"}]
+    text = _decode_text(data)
+    if text is None:
+        raise ValueError(f"{a['remote_path']} looks binary ({mime}); pass local_path to save it")
+    return [{"type": "text", "text": text}]
+
+
+def _decode_text(data: bytes) -> str | None:
+    """Decode a text file (UTF-8, UTF-16 with BOM, or Korean cp949); None if it looks binary."""
+    for bom, enc in ((b"\xef\xbb\xbf", "utf-8-sig"), (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(bom):
+            try:
+                return data.decode(enc)
+            except UnicodeDecodeError:
+                return None
+    if b"\x00" in data:
+        return None
+    for enc in ("utf-8", "cp949"):  # cp949 is common for older Korean Windows text files
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return None
+
+
 def call_tool(name: str, a: dict) -> list:
     shot = bool(a.get("screenshot"))
     guard = a.get("window")
@@ -257,6 +412,15 @@ def call_tool(name: str, a: dict) -> list:
             text += (f" PC is up after {r['waited_s']}s ({r['checked']})." if r["up"]
                      else f" PC did not answer within {r['waited_s']}s on {r['checked']}.")
         return [{"type": "text", "text": text}]
+    if name == "list_files":
+        return list_files(a)
+    if name == "upload_file":
+        return upload_file(a)
+    if name == "download_file":
+        return download_file(a)
+    if name == "delete_file":
+        res = _json("POST", "/files/delete", {"path": a["remote_path"]})
+        return [{"type": "text", "text": f"deleted {res['deleted']}"}]
     if name == "ui_tree":
         return ui_tree(a)
     if name == "ui_action":
@@ -289,7 +453,7 @@ def handle(msg: dict) -> dict | None:
         p = msg.get("params", {})
         try:
             result = {"content": call_tool(p.get("name"), p.get("arguments") or {})}
-        except (RemoteError, KeyError, ValueError) as e:
+        except (RemoteError, KeyError, ValueError, OSError) as e:
             result = {"content": [{"type": "text", "text": f"error: {e}"}], "isError": True}
     else:
         return {"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"unknown method {method}"}}
